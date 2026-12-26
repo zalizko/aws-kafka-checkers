@@ -1,0 +1,23 @@
+spring:
+  application:
+    name: game-service
+
+checkers:
+  kafka:
+    bootstrap-servers: localhost:9092
+    format: json
+    schema-registry: checkers-dev
+    region: eu-north-1
+    state-dir:
+    processing-guarantee: exactly_once_v2
+    properties: {}
+
+  game:
+    move-time: 2m
+  metrics:
+    cloudwatch: false
+    interval: 1m
+
+logging:
+  level:
+    org.apache.kafka: warn

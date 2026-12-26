@@ -1,0 +1,36 @@
+{
+  "type": "record",
+  "name": "GameState",
+  "namespace": "checkers.avro",
+  "doc": "A record of game-state: the snapshot of a game after its latest accepted command.",
+  "fields": [
+    {"name": "gameId", "type": "string"},
+    {
+      "name": "status",
+      "type": {"type": "enum", "name": "GameStatus", "symbols": ["WAITING_FOR_OPPONENT", "IN_PROGRESS", "FINISHED"]}
+    },
+    {
+      "name": "white",
+      "type": {
+        "type": "record",
+        "name": "Player",
+        "fields": [
+          {"name": "playerId", "type": "string"},
+          {"name": "name", "type": "string"}
+        ]
+      }
+    },
+    {"name": "black", "type": ["null", "Player"], "default": null},
+    {"name": "board", "type": {"type": "map", "values": "string"}, "doc": "Square (e.g. c3) to piece (e.g. WHITE_MAN)"},
+    {"name": "turn", "type": {"type": "enum", "name": "Side", "symbols": ["WHITE", "BLACK"]}},
+    {"name": "legalMoves", "type": {"type": "array", "items": "string"}},
+    {"name": "moveNumber", "type": "int"},
+    {"name": "lastMove", "type": ["null", "string"], "default": null},
+    {"name": "winner", "type": ["null", "Side"], "default": null},
+    {
+      "name": "finishReason",
+      "type": ["null", {"type": "enum", "name": "FinishReason", "symbols": ["NO_MOVES", "RESIGNATION"]}],
+      "default": null
+    }
+  ]
+}

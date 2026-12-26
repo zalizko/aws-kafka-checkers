@@ -1,0 +1,107 @@
+{
+  "type": "record",
+  "name": "EventRecord",
+  "namespace": "checkers.avro",
+  "doc": "A record of game-events: an accepted fact or the rejection of a command.",
+  "fields": [
+    {
+      "name": "event",
+      "type": [
+        {
+          "type": "record",
+          "name": "GameCreated",
+          "fields": [
+            {"name": "gameId", "type": "string"},
+            {"name": "commandId", "type": "string"},
+            {"name": "playerId", "type": "string"},
+            {"name": "playerName", "type": "string"}
+          ]
+        },
+        {
+          "type": "record",
+          "name": "PlayerJoined",
+          "fields": [
+            {"name": "gameId", "type": "string"},
+            {"name": "commandId", "type": "string"},
+            {"name": "playerId", "type": "string"},
+            {"name": "playerName", "type": "string"}
+          ]
+        },
+        {
+          "type": "record",
+          "name": "MoveMade",
+          "fields": [
+            {"name": "gameId", "type": "string"},
+            {"name": "commandId", "type": "string"},
+            {"name": "playerId", "type": "string"},
+            {"name": "move", "type": "string"},
+            {"name": "moveNumber", "type": "int"}
+          ]
+        },
+        {
+          "type": "record",
+          "name": "GameFinished",
+          "fields": [
+            {"name": "gameId", "type": "string"},
+            {"name": "commandId", "type": "string"},
+            {
+              "name": "winner",
+              "type": ["null", {"type": "enum", "name": "Side", "symbols": ["WHITE", "BLACK"]}],
+              "default": null,
+              "doc": "null for a draw"
+            },
+            {
+              "name": "reason",
+              "type": {
+                "type": "enum",
+                "name": "FinishReason",
+                "symbols": ["NO_MOVES", "RESIGNATION", "TIMEOUT", "AGREEMENT", "REPETITION", "KING_MOVES", "THREE_KINGS"]
+              }
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "CommandRejected",
+          "fields": [
+            {"name": "gameId", "type": "string"},
+            {"name": "commandId", "type": "string"},
+            {"name": "playerId", "type": "string"},
+            {
+              "name": "reason",
+              "type": {
+                "type": "enum",
+                "name": "RejectionReason",
+                "symbols": [
+                  "GAME_ALREADY_EXISTS", "GAME_NOT_FOUND", "GAME_FULL", "ALREADY_IN_GAME", "GAME_NOT_STARTED",
+                  "GAME_FINISHED", "NOT_A_PLAYER", "NOT_YOUR_TURN", "INVALID_MOVE", "NO_PIECE", "NOT_YOUR_PIECE",
+                  "CAPTURE_REQUIRED", "CAPTURE_INCOMPLETE", "ILLEGAL_MOVE", "DRAW_ALREADY_OFFERED",
+                  "NO_DRAW_OFFER"
+                ]
+              }
+            },
+            {"name": "message", "type": ["null", "string"], "default": null}
+          ]
+        },
+        {
+          "type": "record",
+          "name": "DrawOffered",
+          "fields": [
+            {"name": "gameId", "type": "string"},
+            {"name": "commandId", "type": "string"},
+            {"name": "playerId", "type": "string"}
+          ]
+        },
+        {
+          "type": "record",
+          "name": "DrawDeclined",
+          "fields": [
+            {"name": "gameId", "type": "string"},
+            {"name": "commandId", "type": "string"},
+            {"name": "playerId", "type": "string"}
+          ]
+        }
+      ]
+    }
+  ]
+}

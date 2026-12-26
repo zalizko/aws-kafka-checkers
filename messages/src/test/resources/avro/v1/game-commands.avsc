@@ -1,0 +1,52 @@
+{
+  "type": "record",
+  "name": "CommandRecord",
+  "namespace": "checkers.avro",
+  "doc": "A record of game-commands: one player request, not validated yet.",
+  "fields": [
+    {
+      "name": "command",
+      "type": [
+        {
+          "type": "record",
+          "name": "CreateGame",
+          "fields": [
+            {"name": "commandId", "type": "string"},
+            {"name": "gameId", "type": "string"},
+            {"name": "playerId", "type": "string"},
+            {"name": "playerName", "type": "string"}
+          ]
+        },
+        {
+          "type": "record",
+          "name": "JoinGame",
+          "fields": [
+            {"name": "commandId", "type": "string"},
+            {"name": "gameId", "type": "string"},
+            {"name": "playerId", "type": "string"},
+            {"name": "playerName", "type": "string"}
+          ]
+        },
+        {
+          "type": "record",
+          "name": "MakeMove",
+          "fields": [
+            {"name": "commandId", "type": "string"},
+            {"name": "gameId", "type": "string"},
+            {"name": "playerId", "type": "string"},
+            {"name": "move", "type": "string"}
+          ]
+        },
+        {
+          "type": "record",
+          "name": "Resign",
+          "fields": [
+            {"name": "commandId", "type": "string"},
+            {"name": "gameId", "type": "string"},
+            {"name": "playerId", "type": "string"}
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+package checkers.messages;
+
+public enum RejectionReason {
+    GAME_ALREADY_EXISTS,
+    GAME_NOT_FOUND,
+    GAME_FULL,
+    ALREADY_IN_GAME,
+    GAME_NOT_STARTED,
+    GAME_FINISHED,
+    NOT_A_PLAYER,
+    NOT_YOUR_TURN,
+    INVALID_MOVE,
+    NO_PIECE,
+    NOT_YOUR_PIECE,
+    CAPTURE_REQUIRED,
+    CAPTURE_INCOMPLETE,
+    ILLEGAL_MOVE,
+    DRAW_ALREADY_OFFERED,
+    NO_DRAW_OFFER
+}

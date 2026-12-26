@@ -1,0 +1,13 @@
+.env
+.git
+.gradle
+.idea
+.kotlin
+**/build
+**/.gradle
+**/node_modules
+frontend/*
+!frontend/build.gradle.kts
+infra/cdk.out
+docs
+**/.DS_Store
