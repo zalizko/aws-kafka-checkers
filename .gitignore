@@ -12,8 +12,6 @@ build/
 node_modules/
 frontend/dist/
 
-cdk.out/
-
 .DS_Store
 test-results/
 playwright-report/

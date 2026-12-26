@@ -14,6 +14,5 @@ include(
     "game-service",
     "gateway",
     "frontend",
-    "infra",
     "tools:ntail-check",
 )

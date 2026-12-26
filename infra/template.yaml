@@ -1,0 +1,569 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Checkers on Kafka: game server, frontend and CI/CD"
+
+Parameters:
+  GithubRepo:
+    Type: String
+    Description: GitHub repository (owner/name) whose main branch may deploy; the images come from its owner's GHCR
+    AllowedPattern: '[\w.-]+/[\w.-]+'
+  AlertEmail:
+    Type: String
+    Description: Address for the budget and consumer lag alerts
+    AllowedPattern: '[^@\s]+@[^@\s]+'
+  ServerAmi:
+    Type: AWS::EC2::Image::Id
+    Description: Amazon Linux 2023 arm64 AMI of the server; a new value replaces the instance
+    Default: ami-0d628283fcb247ed1
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: checkers
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  ServerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTP from CloudFront only; no SSH, access goes through SSM Session Manager
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - Description: CloudFront
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          # com.amazonaws.global.cloudfront.origin-facing; the ID is different in every region
+          SourcePrefixListId: pl-fab65393
+
+  Logs:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: /checkers/app
+      RetentionInDays: 7
+
+  SchemaRegistry:
+    Type: AWS::Glue::Registry
+    Properties:
+      Name: checkers
+      Description: Avro schemas of the checkers Kafka topics
+
+  DevSchemaRegistry:
+    Type: AWS::Glue::Registry
+    Properties:
+      Name: checkers-dev
+      Description: Avro schemas of the checkers Kafka topics, local development
+
+  ServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: server
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/checkers/*
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt Logs.Arn
+              - Effect: Allow
+                Action:
+                  - glue:GetRegistry
+                  - glue:CreateSchema
+                  - glue:GetSchema
+                  - glue:UpdateSchema
+                  - glue:RegisterSchemaVersion
+                  - glue:GetSchemaByDefinition
+                  - glue:ListSchemaVersions
+                  - glue:PutSchemaVersionMetadata
+                  - glue:QuerySchemaVersionMetadata
+                Resource:
+                  - !GetAtt SchemaRegistry.Arn
+                  - !Sub arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:schema/checkers/*
+              - Effect: Allow
+                Action: glue:GetSchemaVersion
+                Resource: "*"
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    "cloudwatch:namespace": Checkers
+
+  ServerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref ServerRole
+
+  ServerLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions:
+          HttpTokens: required
+          # The services run in Docker containers, one network hop further from the instance metadata service.
+          HttpPutResponseHopLimit: 2
+
+  Server:
+    Type: AWS::EC2::Instance
+    DependsOn:
+      - PublicDefaultRoute
+      - PublicSubnetRoutes
+    Properties:
+      ImageId: !Ref ServerAmi
+      InstanceType: t4g.small
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds:
+        - !GetAtt ServerSecurityGroup.GroupId
+      IamInstanceProfile: !Ref ServerInstanceProfile
+      LaunchTemplate:
+        LaunchTemplateId: !Ref ServerLaunchTemplate
+        Version: !GetAtt ServerLaunchTemplate.LatestVersionNumber
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 8
+            VolumeType: gp3
+            Encrypted: true
+      Tags:
+        - Key: Name
+          Value: checkers-server
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -euxo pipefail
+          dnf install -y docker
+          systemctl enable --now docker
+          mkdir -p /opt/checkers
+          cat > /opt/checkers/deploy.sh <<'DEPLOY'
+          #!/bin/bash
+          set -euo pipefail
+
+          TAG="${1:-latest}"
+          REGION="${AWS_REGION:-eu-north-1}"
+
+          param() {
+            aws ssm get-parameter --region "$REGION" --name "/checkers/$1" --with-decryption --query Parameter.Value --output text
+          }
+
+          # GHCR image names are lowercase, GitHub owner names need not be.
+          REGISTRY="$(param images/registry | tr '[:upper:]' '[:lower:]')"
+          if GHCR_TOKEN="$(param ghcr/token 2>/dev/null)"; then
+            echo "$GHCR_TOKEN" | docker login ghcr.io --username "$(param ghcr/user)" --password-stdin
+          fi
+
+          export SPRING_PROFILES_ACTIVE=prod
+          export KAFKA_BOOTSTRAP_SERVERS="$(param kafka/bootstrap-servers)"
+          export KAFKA_USERNAME="$(param kafka/username)"
+          export KAFKA_PASSWORD="$(param kafka/password)"
+          export CHECKERS_GATEWAY_ALLOWEDORIGINS="$(param web/allowed-origins)"
+          export JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75"
+
+          start() {
+            local name="$1"
+            shift
+            docker pull "$REGISTRY/checkers-$name:$TAG"
+            docker rm --force "$name" >/dev/null 2>&1 || true
+            docker run --detach --name "$name" --restart unless-stopped --memory 768m \
+              --log-driver awslogs --log-opt awslogs-region="$REGION" \
+              --log-opt awslogs-group=/checkers/app --log-opt awslogs-stream="$name" \
+              -e SPRING_PROFILES_ACTIVE -e KAFKA_BOOTSTRAP_SERVERS -e KAFKA_USERNAME -e KAFKA_PASSWORD -e JAVA_TOOL_OPTIONS \
+              "$@" "$REGISTRY/checkers-$name:$TAG"
+          }
+
+          start game-service
+          start gateway --publish 80:8080 -e CHECKERS_GATEWAY_ALLOWEDORIGINS
+          docker image prune --force
+          echo "Deployed $TAG"
+          DEPLOY
+          chmod 755 /opt/checkers/deploy.sh
+          /opt/checkers/deploy.sh || echo 'First deploy skipped: images or SSM parameters are not there yet'
+
+  ServerAddress:
+    Type: AWS::EC2::EIP
+    DependsOn: GatewayAttachment
+    Properties:
+      Domain: vpc
+      InstanceId: !Ref Server
+
+  Site:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  SiteAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub ${AWS::StackName}-site
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  SitePolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Site
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: HttpsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt Site.Arn
+              - !Sub ${Site.Arn}/*
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+          - Sid: CloudFrontReadsFiles
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub ${Site.Arn}/*
+            Condition:
+              StringEquals:
+                "AWS:SourceArn": !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Cdn}
+
+  Cdn:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: Checkers on Kafka
+        Enabled: true
+        HttpVersion: http2
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        DefaultRootObject: index.html
+        Origins:
+          - Id: site
+            DomainName: !GetAtt Site.RegionalDomainName
+            OriginAccessControlId: !GetAtt SiteAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+          - Id: server
+            DomainName: !Join
+              - ""
+              - - ec2-
+                - !Join ["-", !Split [".", !GetAtt ServerAddress.PublicIp]]
+                - !Sub .${AWS::Region}.compute.amazonaws.com
+            CustomOriginConfig:
+              HTTPPort: 80
+              OriginProtocolPolicy: http-only
+        DefaultCacheBehavior:
+          TargetOriginId: site
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # CachingOptimized
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: server
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # CachingDisabled
+            OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3 # AllViewer
+          - PathPattern: /ws
+            TargetOriginId: server
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # CachingDisabled
+            OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3 # AllViewer
+
+  AllowedOriginsParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /checkers/web/allowed-origins
+      Type: String
+      Value: !Sub https://${Cdn.DomainName}
+
+  ImageRegistryParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /checkers/images/registry
+      Type: String
+      Value: !Sub
+        - ghcr.io/${Owner}
+        - Owner: !Select [0, !Split ["/", !Ref GithubRepo]]
+
+  Alerts:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: checkers-alerts
+
+  AlertsByEmail:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref Alerts
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  GameServiceLagAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: checkers-game-service-consumer-lag
+      AlarmDescription: game-service is more than 100 records behind
+      Namespace: Checkers
+      MetricName: ConsumerLag
+      Dimensions:
+        - Name: Service
+          Value: game-service
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 100
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref Alerts
+      OKActions:
+        - !Ref Alerts
+
+  GatewayLagAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: checkers-gateway-consumer-lag
+      AlarmDescription: gateway is more than 100 records behind
+      Namespace: Checkers
+      MetricName: ConsumerLag
+      Dimensions:
+        - Name: Service
+          Value: gateway
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 100
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref Alerts
+      OKActions:
+        - !Ref Alerts
+
+  BudgetFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: budget
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - budgets:ModifyBudget
+                  - budgets:ViewBudget
+                Resource: !Sub arn:${AWS::Partition}:budgets::${AWS::AccountId}:budget/checkers-monthly
+
+  BudgetFunctionLogs:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      RetentionInDays: 7
+
+  BudgetFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Creates the monthly cost budget, which CloudFormation cannot create in this region
+      Runtime: python3.13
+      Architectures:
+        - arm64
+      Handler: index.handler
+      MemorySize: 128
+      Timeout: 30
+      Role: !GetAtt BudgetFunctionRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref BudgetFunctionLogs
+      Code:
+        ZipFile: |
+          import boto3
+          import cfnresponse
+
+          budgets = boto3.client("budgets", region_name="us-east-1")
+
+
+          def alert(usd, email):
+              return {
+                  "Notification": {
+                      "NotificationType": "ACTUAL",
+                      "ComparisonOperator": "GREATER_THAN",
+                      "Threshold": float(usd),
+                      "ThresholdType": "ABSOLUTE_VALUE",
+                  },
+                  "Subscribers": [{"SubscriptionType": "EMAIL", "Address": email}],
+              }
+
+
+          def delete(account, name):
+              try:
+                  budgets.delete_budget(AccountId=account, BudgetName=name)
+              except budgets.exceptions.NotFoundException:
+                  pass
+
+
+          def handler(event, context):
+              props = event["ResourceProperties"]
+              account, name = props["AccountId"], props["BudgetName"]
+              try:
+                  delete(account, name)
+                  if event["RequestType"] != "Delete":
+                      budgets.create_budget(
+                          AccountId=account,
+                          Budget={
+                              "BudgetName": name,
+                              "BudgetType": "COST",
+                              "TimeUnit": "MONTHLY",
+                              "BudgetLimit": {"Amount": props["LimitUsd"], "Unit": "USD"},
+                          },
+                          NotificationsWithSubscribers=[alert(usd, props["Email"]) for usd in props["AlertsUsd"]],
+                      )
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {}, name)
+              except Exception as e:
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {}, name, reason=str(e))
+
+  Budget:
+    Type: Custom::Budget
+    Properties:
+      ServiceToken: !GetAtt BudgetFunction.Arn
+      ServiceTimeout: 60
+      AccountId: !Ref AWS::AccountId
+      BudgetName: checkers-monthly
+      LimitUsd: "20"
+      AlertsUsd: ["5", "20"]
+      Email: !Ref AlertEmail
+
+  GithubOidc:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+
+  GithubDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: !Sub GitHub Actions deploys from ${GithubRepo} (main)
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GithubOidc
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                "token.actions.githubusercontent.com:aud": sts.amazonaws.com
+                "token.actions.githubusercontent.com:sub": !Sub repo:${GithubRepo}:ref:refs/heads/main
+      Policies:
+        - PolicyName: deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Ref AWS::StackId
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Site.Arn
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub ${Site.Arn}/*
+              - Effect: Allow
+                Action: cloudfront:CreateInvalidation
+                Resource: !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Cdn}
+              - Effect: Allow
+                Action: ssm:SendCommand
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Server}
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-RunShellScript
+              - Effect: Allow
+                Action:
+                  - ssm:GetCommandInvocation
+                  - ssm:ListCommandInvocations
+                Resource: "*"
+
+Outputs:
+  Url:
+    Value: !Sub https://${Cdn.DomainName}
+  ServerInstanceId:
+    Value: !Ref Server
+  SiteBucket:
+    Value: !Ref Site
+  DistributionId:
+    Value: !Ref Cdn
+  DeployRoleArn:
+    Value: !GetAtt GithubDeployRole.Arn
