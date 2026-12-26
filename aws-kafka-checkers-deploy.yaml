@@ -1,0 +1,5 @@
+template-file-path: infra/template.yaml
+parameters:
+  GithubRepo: zalizko/aws-kafka-checkers
+  AlertEmail: george.zalizko@gmail.com
+tags: {}
